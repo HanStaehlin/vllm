@@ -231,6 +231,9 @@ class SimpleCPUOffloadScheduler:
         # LCM) but is NOT assumed to equal it.
         self.fa_block_size: int = self.group_block_sizes[self.fa_gidx]
         assert self.block_size % self.fa_block_size == 0
+        self._retention_interval = (
+            vllm_config.cache_config.prefix_cache_retention_interval
+        )
         self.cpu_block_pool: BlockPool = self.cpu_coordinator.block_pool
         # GPU block pool reference - bound after scheduler builds kv_cache_manager
         self._gpu_block_pool: BlockPool | None = None
@@ -421,9 +424,13 @@ class SimpleCPUOffloadScheduler:
         max_hit_len = request.num_tokens - 1 - num_computed_tokens
         if max_hit_len <= 0:
             return 0, False
-        cpu_hit_blocks, hit_length, _ = self.cpu_coordinator.find_longest_cache_hit(
-            remaining_hashes, max_hit_len
+        cpu_hit_blocks, hit_length, num_uncached = (
+            self.cpu_coordinator.find_longest_cache_hit(remaining_hashes, max_hit_len)
         )
+        if num_uncached:
+            self._maybe_register_shared_prefix_junction(
+                request, num_computed_tokens + hit_length + num_uncached
+            )
 
         if hit_length > 0:
             pin_blocks = [
@@ -437,6 +444,25 @@ class SimpleCPUOffloadScheduler:
             )
             return hit_length, True
         return 0, False
+
+    def _maybe_register_shared_prefix_junction(
+        self, request: "Request", boundary: int
+    ) -> None:
+        """Pin a shared-prefix junction where a sparse group cut the CPU hit.
+
+        `boundary` is the end of the longest single-group hit on CPU: the
+        full-attention KV of a shared prefix reaches there, but no
+        Mamba/sliding-window state was retained at its end, because
+        `get_computed_blocks` detects junctions from GPU hits only. Pin it as
+        the local prefix cache does for a GPU hit and the OffloadingConnector
+        does for its hits (#63566), so this request retains the state there
+        and later requests sharing the prefix can hit it.
+        """
+        if self._retention_interval is None:
+            return
+        # Never lower a junction the local prefix cache already set.
+        if boundary > request.shared_prefix_boundary:
+            request.shared_prefix_boundary = boundary
 
     # TODO(yifan): this API now only matches the suffix part of the prefix cache. A more
     # general API should scan blocks in both GPU and CPU block pool in a single pass.
