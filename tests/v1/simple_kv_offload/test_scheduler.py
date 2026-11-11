@@ -3290,6 +3290,97 @@ def test_gpu_prefix_hit_refreshes_cpu_mamba_boundary() -> None:
     assert lru_order.index(mamba[0]) < lru_order.index(newer[0])
 
 
+def _cache_attention_prefix_on_cpu(
+    sched: SimpleCPUOffloadScheduler, request: Request, num_tokens: int
+) -> None:
+    """Store only the full-attention KV of `request`'s first `num_tokens` on CPU,
+    with no Mamba state: a shared root evicted to CPU before any request
+    retained the state at its end."""
+    cpu_pool = sched.cpu_block_pool
+    num_blocks = num_tokens // sched.fa_block_size
+    blocks = cpu_pool.get_new_blocks(num_blocks)
+    cpu_pool.cache_full_blocks(
+        request=request,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=num_blocks,
+        block_size=sched.fa_block_size,
+        kv_cache_group_id=sched.fa_gidx,
+    )
+    cpu_pool.free_blocks(blocks)
+
+
+@pytest.mark.parametrize("retention_interval", [0, None])
+def test_cpu_attention_prefix_without_mamba_state_pins_junction(
+    retention_interval: int | None,
+) -> None:
+    """A sibling finds the shared root's attention KV on CPU but no Mamba state
+    at its end, so the hybrid hit is 0. Under sparse retention the lookup marks
+    the root's end as a shared-prefix junction, as `get_computed_blocks` does
+    for a GPU hit, so the recompute retains the state there. Dense retention
+    (None) keeps every state anyway and needs no junction."""
+    block_size = 4 * BLOCK_SIZE
+    fix = _make_hybrid_attention_mamba_scheduler(block_size=block_size)
+    sched = fix.scheduler
+    sched._retention_interval = retention_interval
+    req = _make_cp_request(num_blocks=3, virtual_block_size=block_size)
+    _cache_attention_prefix_on_cpu(sched, req, 2 * block_size)
+
+    assert sched.get_num_new_matched_tokens(req, 0) == (0, False)
+    expected = 2 * block_size if retention_interval is not None else 0
+    assert req.shared_prefix_boundary == expected
+
+
+def test_cpu_junction_is_absolute_after_a_local_prefix() -> None:
+    """With a local (GPU) prefix of one block, the CPU lookup covers the suffix
+    only; the junction must still be the absolute end of the attention KV."""
+    block_size = 4 * BLOCK_SIZE
+    fix = _make_hybrid_attention_mamba_scheduler(block_size=block_size)
+    sched = fix.scheduler
+    req = _make_cp_request(num_blocks=4, virtual_block_size=block_size)
+    _cache_attention_prefix_on_cpu(sched, req, 3 * block_size)
+
+    assert sched.get_num_new_matched_tokens(req, block_size) == (0, False)
+    assert req.shared_prefix_boundary == 3 * block_size
+
+
+def test_cpu_junction_does_not_lower_an_existing_junction() -> None:
+    block_size = 4 * BLOCK_SIZE
+    fix = _make_hybrid_attention_mamba_scheduler(block_size=block_size)
+    sched = fix.scheduler
+    req = _make_cp_request(num_blocks=4, virtual_block_size=block_size)
+    req.shared_prefix_boundary = 3 * block_size
+    _cache_attention_prefix_on_cpu(sched, req, 2 * block_size)
+
+    assert sched.get_num_new_matched_tokens(req, 0) == (0, False)
+    assert req.shared_prefix_boundary == 3 * block_size
+
+
+def test_cpu_junction_not_set_when_mamba_state_is_on_cpu() -> None:
+    """With the Mamba state at the root's end on CPU, the hit covers the root
+    and no junction is needed."""
+    block_size = 4 * BLOCK_SIZE
+    fix = _make_hybrid_attention_mamba_scheduler(block_size=block_size)
+    sched = fix.scheduler
+    cpu_pool = sched.cpu_block_pool
+    req = _make_cp_request(num_blocks=3, virtual_block_size=block_size)
+    _cache_attention_prefix_on_cpu(sched, req, 2 * block_size)
+    mamba = cpu_pool.get_new_blocks(2)
+    cpu_pool.cache_full_blocks(
+        request=req,
+        blocks=mamba,
+        num_cached_blocks=0,
+        num_full_blocks=2,
+        block_size=sched.group_block_sizes[1],
+        kv_cache_group_id=1,
+    )
+    cpu_pool.free_blocks(mamba)
+
+    hit, is_async = sched.get_num_new_matched_tokens(req, 0)
+    assert (hit, is_async) == (2 * block_size, True)
+    assert req.shared_prefix_boundary == 0
+
+
 def test_external_lookup_rejects_misaligned_local_prefix(caplog_vllm) -> None:
     scheduler_block_size = 4 * BLOCK_SIZE
     fix = _make_hybrid_attention_mamba_scheduler(block_size=scheduler_block_size)
